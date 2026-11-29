@@ -1,0 +1,27 @@
+dataset:
+  name: ai4bharat/IndicVoices
+  config: hindi
+  split: train
+  max_samples: 2000        # size of the small subset (kept samples)
+  max_scan: 20000          # safety cap on streamed examples
+  hf_token_env: HF_TOKEN   # dataset is gated; export HF_TOKEN
+
+paths:
+  raw_dir: /path/to/workspace/raw
+  processed_dir: /path/to/workspace/processed
+  hf_cache_dir: /path/to/workspace/hf_cache
+
+filters:
+  min_duration: 5.0        # seconds
+  max_duration: 30.0
+  min_snr: 15.0            # dB, estimated from audio (dataset has no SNR field); null disables
+  min_avg_words_per_sec: 0.5   # avg word count (words / duration) bounds
+  max_avg_words_per_sec: 5.0
+  min_words: 3
+
+audio:
+  sample_rate: 16000
+
+split:
+  val_fraction: 0.05
+  seed: 42

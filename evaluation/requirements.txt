@@ -1,0 +1,8 @@
+# Evaluation reuses the training environment (torch, transformers, peft, ...); only extras are listed here.
+pyarrow
+soundfile
+numpy
+pyyaml
+huggingface_hub
+torch
+torchaudio

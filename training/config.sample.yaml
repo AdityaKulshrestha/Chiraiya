@@ -1,0 +1,94 @@
+# Training config for Hindi ASR: Conformer encoder -> projector -> Nandi-Mini LLM (+LoRA).
+# Override from CLI with bare `key.sub=value` args, e.g. `train.max_steps=20 run_name=smoke`.
+
+run_name: hi_asr_v1
+seed: 42
+
+paths:
+  root: /path/to/workspace
+  hf_home: /path/to/workspace/hf_cache
+  train_manifest: /path/to/workspace/processed/train.jsonl
+  val_manifest: /path/to/workspace/processed/val.jsonl
+  output_dir: /path/to/workspace/checkpoints   # checkpoints go to <output_dir>/<run_name>/
+  log_dir: /path/to/workspace/logs             # logs go to <log_dir>/<run_name>/
+
+audio:
+  sample_rate: 16000
+  max_duration_s: 30.0     # clips longer than this are dropped
+  min_duration_s: 0.5
+
+encoder:
+  repo_id: ai4bharat/IndicConformer   # NeMo checkpoint; may need HF_TOKEN in env
+  nemo_file: IndicConformer.nemo
+  nemo_extract_dir: /path/to/workspace/cache/nemo   # model_weights.ckpt + model_config.yaml
+  converted_weights: /path/to/workspace/cache/conformer_encoder_nemo_fp32.pt  # encoder-only cache
+  # Architecture (verified against model_config.yaml inside the .nemo at load time)
+  n_mels: 80
+  n_fft: 512
+  win_length: 400
+  hop_length: 160
+  preemph: 0.97
+  d_model: 1024
+  n_layers: 24
+  n_heads: 8
+  ff_dim: 4096
+  conv_kernel: 9
+  subsampling_channels: 256
+  subsampling_factor: 8     # -> 80 ms / 12.5 Hz encoder frames
+
+decoder:
+  repo_id: FrontiersMind/Nandi-Mini-150M-Instruct
+  trust_remote_code: true
+  lora:
+    r: 32
+    alpha: 64
+    dropout: 0.05
+    target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+projector:
+  downsample: stack   # stack | conv
+  k: 2                # frames stacked per LLM step; encoder is 12.5 Hz so k=2 -> 6.25 steps/s
+  hidden: null        # MLP hidden size; null -> d_llm
+
+prompt:
+  # Fixed instruction appended after the audio embeddings; transcript follows the assistant tag.
+  text: "<|user|>Transcribe the audio:<|endoftext|>\n<|assistant|>"
+
+freeze:
+  encoder: false      # false = encoder is trained
+  projector: false
+  llm_base: true      # base LLM weights are always frozen; only LoRA adapters train
+
+optim:
+  lr_encoder: 3.0e-5
+  lr_projector: 5.0e-4
+  lr_lora: 2.0e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  grad_clip: 1.0
+  scheduler: cosine    # cosine | linear
+  warmup_steps: 100
+  min_lr_ratio: 0.05
+
+train:
+  epochs: 10
+  max_steps: null      # if set, overrides epochs
+  batch_size: 8
+  grad_accum: 2
+  precision: bf16      # bf16 | fp32 (autocast)
+  gradient_checkpointing: true
+  num_workers: 4
+  log_every: 10
+  eval_every: 100
+  save_every: 200
+  keep_optimizer_in_latest: true
+  best_metric: wer     # wer | cer
+  resume: null         # path to a checkpoint dir, or "auto" to resume <run_dir>/latest
+  max_train_samples: null   # debug: subset size
+
+eval:
+  batch_size: 16
+  max_samples: null    # null = all of val.jsonl
+  max_new_tokens: 160
+  num_examples: 3      # hypothesis/reference pairs printed at each eval

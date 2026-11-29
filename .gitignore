@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+workspace/
+# local configs (copy from config.sample.yaml)
+*/config.yaml
+# never commit secrets or artifacts
+.env
+*.pt
+*.ckpt
+*.nemo
+*.wav
+*.jsonl

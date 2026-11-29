@@ -1,0 +1,56 @@
+# Evaluation config. Override from CLI with bare `key.sub=value` args, e.g. `checkpoint.which=latest max_samples=20`.
+
+seed: 42
+device: cuda
+
+checkpoint:
+  run_name: hi_asr_v1        # must match training/config.yaml `run_name`
+  which: best                # best | latest | none (none = freshly initialised model, pipeline mechanics only)
+  root: /path/to/workspace/checkpoints
+  path: null                 # explicit checkpoint dir; overrides root/run_name/which
+  model_config: null         # null -> <root>/<run_name>/config_resolved.yaml if present, else training/config.yaml
+
+benchmark:
+  name: contextual_asr_benchmark
+  hf_id: sarvamai/contextual_asr_benchmark
+  split: test
+  languages: [hindi]         # keys of `language_configs`; add more languages there to evaluate them
+  language_configs:
+    hindi: {hf_config: hi-IN, code: hi}
+    # bengali: {hf_config: bn-IN, code: bn}
+    # marathi: {hf_config: mr-IN, code: mr}
+  category_columns: []       # extra manifest columns to report WER/CER breakdowns for (e.g. [domain]); none in this dataset
+
+max_samples: null            # null = all
+batch_size: 16               # forced to 1 when context.enabled (each sample has its own prompt)
+max_new_tokens: 160
+decoding:
+  num_beams: 1               # only greedy (1) is implemented by training ASRModel.transcribe
+
+context:
+  enabled: false             # EXPERIMENTAL: model was NOT trained with context; expect it to hurt or be ignored
+  max_context_tokens: 384    # keep the last N tokens of the context text
+  strip_instruction: true    # drop the dataset's "You will transcribe ..." boilerplate
+
+audio:
+  sample_rate: 16000
+  min_duration_s: 5.0        # training range lower bound (used by short_policy)
+  max_duration_s: 30.0       # training range upper bound (used by long_policy)
+  long_policy: chunk         # chunk (split into <=max_duration_s pieces, join with space) | truncate | none
+  short_policy: none         # none | pad (pad with silence to min_duration_s)
+
+normalize:
+  nfc: true
+  remove_zero_width: true    # ZWJ/ZWNJ/BOM
+  strip_punctuation: true    # unicode punctuation/symbols incl. danda '।'
+  digits: ascii              # ascii (Devanagari digits -> 0-9) | none
+  lowercase_latin: true
+  strip_nukta: false         # drop the nukta sign (क़->क, ज़->ज ...)
+
+duration_buckets_s: [0, 2, 5, 10, 30]   # bucket edges for the breakdown (last bucket is open-ended)
+
+paths:
+  hf_home: /path/to/workspace/hf_cache
+  eval_data: /path/to/workspace/eval_data     # <eval_data>/<benchmark>/<language>/{audio/,manifest.jsonl}
+  output_dir: /path/to/workspace/eval         # <output_dir>/<run_name>/<benchmark>/<language>_<which>[_ctx]/
+  training_dir: training                                   # relative to the project root
