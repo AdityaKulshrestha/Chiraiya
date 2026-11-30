@@ -11,26 +11,41 @@ checkpoint:
   model_config: null         # null -> <root>/<run_name>/config_resolved.yaml if present, else training/config.yaml
 
 benchmark:
-  name: contextual_asr_benchmark
-  hf_id: sarvamai/contextual_asr_benchmark
-  split: test
-  languages: [hindi]         # keys of `language_configs`; add more languages there to evaluate them
-  language_configs:
-    hindi: {hf_config: hi-IN, code: hi}
-    # bengali: {hf_config: bn-IN, code: bn}
-    # marathi: {hf_config: mr-IN, code: mr}
-  category_columns: []       # extra manifest columns to report WER/CER breakdowns for (e.g. [domain]); none in this dataset
+  name: contextual_asr_benchmark   # choose one from `benchmarks:` below: contextual_asr_benchmark | ringg_asr_benchmark
+  # any key set here (e.g. `benchmark.languages=[fleurs]`) overrides the selected benchmark's entry below
+
+benchmarks:
+  contextual_asr_benchmark:
+    hf_id: sarvamai/contextual_asr_benchmark
+    split: test
+    data_files: "{hf_config}/{split}-*.parquet"   # glob inside the HF repo
+    text_column: text
+    languages: [hindi]         # keys of `language_configs`; add more languages there to evaluate them
+    language_configs:
+      hindi: {hf_config: hi-IN, code: hi}
+      # bengali: {hf_config: bn-IN, code: bn}
+      # marathi: {hf_config: mr-IN, code: mr}
+    category_columns: []       # extra manifest columns to report WER/CER breakdowns for (e.g. [domain]); none in this dataset
+  ringg_asr_benchmark:         # Hindi, 10k utterances / 15.5 h in six Vistaar-derived parts (16 kHz)
+    hf_id: RinggAI/ASR-Benchmarking-Dataset
+    split: eval
+    data_files: "data/{hf_config}/{split}-*.parquet"
+    text_column: original_reference
+    languages: [indictts, fleurs, commonvoice, kathbath, kathbath_noisy, mucs]   # parts; each is scored separately
+    language_configs:
+      indictts: {hf_config: indictts, code: hi}
+      fleurs: {hf_config: fleurs, code: hi}
+      commonvoice: {hf_config: commonvoice, code: hi}
+      kathbath: {hf_config: kathbath, code: hi}
+      kathbath_noisy: {hf_config: kathbath_noisy, code: hi}
+      mucs: {hf_config: mucs, code: hi}
+    category_columns: []
 
 max_samples: null            # null = all
-batch_size: 16               # forced to 1 when context.enabled (each sample has its own prompt)
+batch_size: 16
 max_new_tokens: 160
 decoding:
   num_beams: 1               # only greedy (1) is implemented by training ASRModel.transcribe
-
-context:
-  enabled: false             # EXPERIMENTAL: model was NOT trained with context; expect it to hurt or be ignored
-  max_context_tokens: 384    # keep the last N tokens of the context text
-  strip_instruction: true    # drop the dataset's "You will transcribe ..." boilerplate
 
 audio:
   sample_rate: 16000
@@ -52,5 +67,5 @@ duration_buckets_s: [0, 2, 5, 10, 30]   # bucket edges for the breakdown (last b
 paths:
   hf_home: /path/to/workspace/hf_cache
   eval_data: /path/to/workspace/eval_data     # <eval_data>/<benchmark>/<language>/{audio/,manifest.jsonl}
-  output_dir: /path/to/workspace/eval         # <output_dir>/<run_name>/<benchmark>/<language>_<which>[_ctx]/
+  output_dir: /path/to/workspace/eval         # <output_dir>/<run_name>/<benchmark>/<language>_<which>/
   training_dir: training                                   # relative to the project root

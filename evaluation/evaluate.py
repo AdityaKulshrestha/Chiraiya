@@ -2,8 +2,8 @@
 
     uv run --no-project --python .venv/bin/python evaluation/evaluate.py [--config evaluation/config.yaml] [key=value ...]
 
-Writes <output_dir>/<run_name>/<benchmark>/<language>_<which>[_ctx]/{predictions.jsonl, metrics.json, eval.log}
-and a combined <output_dir>/<run_name>/<benchmark>/summary_<which>[_ctx].json.
+Writes <output_dir>/<run_name>/<benchmark>/<language>_<which>/{predictions.jsonl, metrics.json, eval.log}
+and a combined <output_dir>/<run_name>/<benchmark>/summary_<which>.json.
 """
 import argparse
 import json
@@ -23,11 +23,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "training"))
 from normalize import aggregate, normalize, sample_errors  # noqa: E402
-from prepare_benchmark import manifest_path, prepare_language  # noqa: E402
+from prepare_benchmark import manifest_path, prepare_language, resolve_benchmark  # noqa: E402
 from utils import load_config, resolved_config_str, seed_everything, setup_logging  # noqa: E402
 
 log = logging.getLogger("evaluate")
-INSTRUCTION_MARK = "Context of the the conversation so far:"
 
 
 def load_manifest(path, max_samples):
@@ -74,21 +73,6 @@ def make_segments(rows, acfg):
     return segs, stats
 
 
-def build_context_ids(model, ctx_cfg, context: str):
-    """Prompt ids with the benchmark context inserted after the user tag (EXPERIMENTAL; never seen in training)."""
-    tok = model.decoder.tokenizer
-    text = model.cfg["prompt"]["text"]
-    tag = "<|user|>"
-    head, tail = (tag, text[len(tag):]) if text.startswith(tag) else ("", text)
-    ctx = context or ""
-    if ctx_cfg.get("strip_instruction", True) and INSTRUCTION_MARK in ctx:
-        ctx = ctx[ctx.index(INSTRUCTION_MARK):]
-    ctx_ids = tok(ctx.strip() + "\n", add_special_tokens=False).input_ids[-ctx_cfg["max_context_tokens"]:]
-    ids = (tok(head, add_special_tokens=False).input_ids if head else []) + ctx_ids \
-        + tok(tail, add_special_tokens=False).input_ids
-    return torch.tensor(ids)
-
-
 def load_model(cfg, dev):
     from model import ASRModel, load_checkpoint
     ck = cfg["checkpoint"]
@@ -113,14 +97,11 @@ def load_model(cfg, dev):
 
 
 @torch.no_grad()
-def transcribe_segments(model, segs, rows, cfg, dev):
-    ctx_on = cfg["context"]["enabled"]
-    bs = 1 if ctx_on else cfg["batch_size"]
-    if ctx_on and cfg["batch_size"] != 1:
-        log.info("context enabled -> batch size forced to 1")
+def transcribe_segments(model, segs, cfg, dev):
+    bs = cfg["batch_size"]
     order = sorted(range(len(segs)), key=lambda k: len(segs[k][2]))  # length-sorted batches
     out = [None] * len(segs)
-    t0, orig_prompt = time.time(), model.prompt_ids
+    t0 = time.time()
     for b in range(0, len(order), bs):
         idx = order[b:b + bs]
         wavs = [segs[k][2] for k in idx]
@@ -128,8 +109,6 @@ def transcribe_segments(model, segs, rows, cfg, dev):
         batch = torch.zeros(len(wavs), int(lens.max()))
         for j, w in enumerate(wavs):
             batch[j, :len(w)] = torch.from_numpy(w)
-        if ctx_on:
-            model.prompt_ids = build_context_ids(model, cfg["context"], rows[segs[idx[0]][0]].get("context")).to(dev)
         hyps = model.transcribe(batch.to(dev), lens.to(dev), cfg["max_new_tokens"])
         for k, h in zip(idx, hyps):
             out[k] = h
@@ -138,7 +117,6 @@ def transcribe_segments(model, segs, rows, cfg, dev):
             el = time.time() - t0
             log.info("decoded %d/%d segments (%.1fs elapsed, ETA %.0fs)", done, len(order), el,
                      el / done * (len(order) - done))
-    model.prompt_ids = orig_prompt
     return out
 
 
@@ -168,7 +146,7 @@ def evaluate_language(model, cfg, lang, out_dir, dev, state):
              cfg["audio"]["min_duration_s"], cfg["audio"]["max_duration_s"], cfg["audio"]["short_policy"],
              cfg["audio"]["long_policy"], stats)
     t0 = time.time()
-    seg_hyps = transcribe_segments(model, segs, rows, cfg, dev)
+    seg_hyps = transcribe_segments(model, segs, cfg, dev)
     infer_s = time.time() - t0
     pieces = defaultdict(list)
     for (i, j, _), h in zip(segs, seg_hyps):
@@ -191,7 +169,7 @@ def evaluate_language(model, cfg, lang, out_dir, dev, state):
     metrics = {
         "language": lang, "benchmark": cfg["benchmark"]["name"], "split": cfg["benchmark"]["split"],
         "run_name": cfg["checkpoint"]["run_name"], "checkpoint": cfg["checkpoint"]["which"],
-        "checkpoint_step": state.get("step"), "context_enabled": cfg["context"]["enabled"],
+        "checkpoint_step": state.get("step"),
         "overall": r4(aggregate(scored)),
         "mean_sample_wer": round(float(np.mean([s["wer"] for s in scored])), 5),
         "empty_hypotheses": sum(1 for s in scored if not s["hypothesis_norm"]),
@@ -220,15 +198,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(HERE, "config.yaml"))
     args, overrides = ap.parse_known_args()
-    cfg = load_config(args.config, overrides)
-    ck, ctx = cfg["checkpoint"], cfg["context"]
-    suffix = f"{ck['which']}" + ("_ctx" if ctx["enabled"] else "")
+    cfg = resolve_benchmark(load_config(args.config, overrides))
+    ck = cfg["checkpoint"]
+    suffix = ck["which"]
     bench_dir = os.path.join(cfg["paths"]["output_dir"], ck["run_name"], cfg["benchmark"]["name"])
     os.makedirs(bench_dir, exist_ok=True)
     setup_logging(os.path.join(bench_dir, f"eval_{suffix}.log"))
     log.info("resolved config:\n%s", resolved_config_str(cfg))
-    if ctx["enabled"]:
-        log.warning("EXPERIMENTAL: context prompting enabled; the model was not trained with context")
     if cfg["decoding"]["num_beams"] != 1:
         raise NotImplementedError("only greedy decoding (decoding.num_beams=1) is implemented")
     seed_everything(cfg["seed"])

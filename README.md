@@ -2,14 +2,17 @@
 
 A small ASR model trained on a subset of [ai4bharat/IndicVoices](https://huggingface.co/datasets/ai4bharat/IndicVoices) (Hindi).
 
-## Status
+## Pipeline
 
-| Stage            | Folder             | Status      |
-|------------------|--------------------|-------------|
-| Data preparation | `data_preparation/`| Ready       |
-| Training         | `training/`        | Ready (see Training) |
-| Evaluation       | `evaluation/`      | Ready (see Evaluation) |
-| Post-training    | `post_training/`   | Ready (see Post-training, GRPO) |
+| Stage            | Folder             | Entry point                         | Details |
+|------------------|--------------------|-------------------------------------|---------|
+| Data preparation | `data_preparation/`| `prepare_data.py --config <yaml>`   | [Setup](#setup), [Output](#output) |
+| Training (SFT)   | `training/`        | `training/launch.sh`                | [Training](#training) |
+| Post-training    | `post_training/`   | `post_training/launch.sh`           | [Post-training (GRPO)](#post-training-grpo) |
+| Evaluation       | `evaluation/`      | `evaluation/run_eval.sh`            | [Evaluation](#evaluation) |
+
+Reproduce end to end: set up the environment and configs ([Setup](#setup)) -> prepare IndicVoices -> SFT ->
+prepare Kathbath -> GRPO from the SFT checkpoint -> evaluate both checkpoints.
 
 ## Layout
 
@@ -184,13 +187,25 @@ with **reward = −WER**.
 
 ## Evaluation
 
-Benchmark: [sarvamai/contextual_asr_benchmark](https://huggingface.co/datasets/sarvamai/contextual_asr_benchmark)
-(synthetic voice-bot replies; Hindi `hi-IN`, test split: 611 clips, 0.33 h, median 1.1 s, so mostly *shorter*
-than the 5-30 s training range). Columns: `audio`, `text`, `language`, `context` (bot persona + conversation
-history + the question the bot asked). The main metric is **plain** ASR (audio only, the training prompt).
-Passing `context` is an optional, **experimental** flag (`context.enabled=true`, batch size 1): the model was
-never trained with context, so expect no gain or a loss. Text is normalised (NFC, punctuation/danda removed,
-Devanagari digits -> ASCII, latin lowercased; see `evaluation/normalize.py`) for both reference and hypothesis.
+Two benchmarks are available; pick one with `benchmark.name` (default `contextual_asr_benchmark`):
+
+| `benchmark.name` | Dataset | Content |
+|------------------|---------|---------|
+| `contextual_asr_benchmark` | [sarvamai/contextual_asr_benchmark](https://huggingface.co/datasets/sarvamai/contextual_asr_benchmark) | voice-bot replies, 611 clips |
+| `ringg_asr_benchmark` | [RinggAI/ASR-Benchmarking-Dataset](https://huggingface.co/datasets/RinggAI/ASR-Benchmarking-Dataset) | Hindi, 10k clips / 15.5 h in six parts (`indictts`, `fleurs`, `commonvoice`, `kathbath`, `kathbath_noisy`, `mucs`), scored per part against `original_reference` |
+
+```bash
+./evaluation/run_eval.sh benchmark.name=ringg_asr_benchmark checkpoint.run_name=<run>
+./evaluation/run_eval.sh benchmark.name=ringg_asr_benchmark benchmark.languages=[fleurs,mucs]   # subset of parts
+```
+Note: the Ringg references keep English words in Latin script (e.g. "Box office"), and our normalisation does not
+transliterate them, so such words count as errors.
+
+`contextual_asr_benchmark` is a set of synthetic voice-bot replies (Hindi `hi-IN`, test split: 611 clips, 0.33 h,
+median 1.1 s, so mostly *shorter* than the 5-30 s training range). Only the audio is used (the dataset's `context`
+column is ignored: the model is plain ASR and was never trained with context). Text is normalised (NFC,
+punctuation/danda removed, Devanagari digits -> ASCII, latin lowercased; see `evaluation/normalize.py`) for both
+reference and hypothesis.
 
 1. **Deps** (same venv): `uv pip install --python .venv/bin/python -r evaluation/requirements.txt`
 2. **Prepare benchmark** (downloads once to `<paths.eval_data>/<benchmark>/<language>/`
@@ -200,16 +215,15 @@ Devanagari digits -> ASCII, latin lowercased; see `evaluation/normalize.py`) for
    ```bash
    ./evaluation/run_eval.sh                                   # best checkpoint of checkpoint.run_name
    ./evaluation/run_eval.sh checkpoint.run_name=exp2 checkpoint.which=latest max_samples=50
-   ./evaluation/run_eval.sh context.enabled=true              # experimental
    ```
    `checkpoint.which=none` uses an untrained model (pipeline smoke test only).
 4. **Config keys** (`evaluation/config.yaml`): `checkpoint` (`run_name`, `which` best|latest|none, `root`, `path`,
-   `model_config`), `benchmark` (`hf_id`, `split`, `languages`, `language_configs` mapping a name to its HF config,
-   `category_columns`), `max_samples`, `batch_size`, `max_new_tokens`, `context` (`enabled`, `max_context_tokens`),
+   `model_config`), `benchmark.name` (selects an entry of `benchmarks:`; each entry has `hf_id`, `split`, `data_files`, `text_column`,
+   `languages`, `language_configs` mapping a name to its HF config, `category_columns`), `max_samples`, `batch_size`, `max_new_tokens`,
    `audio` (`min/max_duration_s`, `long_policy` chunk|truncate|none, `short_policy` none|pad; the number of clips
    affected is reported), `normalize`, `duration_buckets_s`, `paths`. Add a language by adding an entry to
    `language_configs` and listing it in `benchmark.languages`.
-5. **Outputs**: `<paths.output_dir>/<run_name>/<benchmark>/<language>_<which>[_ctx]/`
+5. **Outputs**: `<paths.output_dir>/<run_name>/<benchmark>/<language>_<which>/`
    with `predictions.jsonl` (id, reference, hypothesis, normalised text, per-sample WER/CER) and `metrics.json`
    (corpus WER/CER, duration-bucket breakdown, audio-policy counts, RTF); plus `eval_<which>.log` and
    `summary_<which>.json` one level up.

@@ -2,8 +2,12 @@
 
     uv run --no-project --python .venv/bin/python evaluation/prepare_benchmark.py [--config evaluation/config.yaml] [key=value ...]
 
+The benchmark is chosen with `benchmark.name` (see the `benchmarks:` registry in the config), e.g.
+`benchmark.name=ringg_asr_benchmark`. Per-benchmark keys: hf_id, split, data_files (glob with {hf_config}/{split}),
+text_column, languages, language_configs, category_columns, keep_extra_columns.
+
 Output: <paths.eval_data>/<benchmark.name>/<language>/{audio/<id>.wav, manifest.jsonl}
-Manifest line: {"id","audio_filepath","text","duration","lang","language","context"}
+Manifest line: {"id","audio_filepath","text","duration","lang","language"}
 """
 import argparse
 import io
@@ -20,6 +24,19 @@ sys.path.insert(0, os.path.join(ROOT, "training"))
 from utils import load_config, setup_logging  # noqa: E402
 
 log = logging.getLogger("prepare_benchmark")
+
+
+def resolve_benchmark(cfg: dict) -> dict:
+    """Select the benchmark named by `benchmark.name` from the `benchmarks:` registry.
+
+    Keys set directly under `benchmark:` (e.g. a CLI override `benchmark.languages=[fleurs]`) win over the registry.
+    """
+    name = cfg["benchmark"]["name"]
+    reg = cfg.get("benchmarks", {})
+    if name not in reg:
+        raise KeyError(f"benchmark.name={name!r} not in `benchmarks:` (choose one of {sorted(reg)})")
+    cfg["benchmark"] = {**reg[name], **cfg["benchmark"]}
+    return cfg
 
 
 def decode_audio(raw: bytes, sr: int) -> np.ndarray:
@@ -46,14 +63,25 @@ def prepare_language(cfg: dict, lang: str, force: bool = False) -> str:
     from huggingface_hub import hf_hub_download
     import pyarrow.parquet as pq
 
-    fname = f"{lc['hf_config']}/{b['split']}-00000-of-00001.parquet"
-    pq_path = hf_hub_download(b["hf_id"], fname, repo_type="dataset", token=os.environ.get("HF_TOKEN"))
-    table = pq.read_table(pq_path)
+    import fnmatch
+    import pyarrow as pa
+    from huggingface_hub import list_repo_files
+
+    token = os.environ.get("HF_TOKEN")
+    pattern = b.get("data_files", "{hf_config}/{split}-*.parquet").format(hf_config=lc["hf_config"], split=b["split"])
+    files = sorted(f for f in list_repo_files(b["hf_id"], repo_type="dataset", token=token) if fnmatch.fnmatch(f, pattern))
+    if not files:
+        raise FileNotFoundError(f"no files matching {pattern!r} in {b['hf_id']}")
+    table = pa.concat_tables([pq.read_table(hf_hub_download(b["hf_id"], f, repo_type="dataset", token=token))
+                              for f in files])
     cols = table.column_names
-    log.info("[%s] %s: %d rows, columns %s", lang, fname, table.num_rows, cols)
+    text_col = b.get("text_column", "text")
+    log.info("[%s] %s: %d rows, columns %s", lang, files, table.num_rows, cols)
     audio_dir = os.path.join(os.path.dirname(man), "audio")
     os.makedirs(audio_dir, exist_ok=True)
-    extra = [c for c in cols if c not in ("audio", "text", "language", "context")]
+    extra = [c for c in cols if c not in ("audio", text_col, "language", "context", "id", "duration")]
+    if not b.get("keep_extra_columns", True):
+        extra = [c for c in extra if c in b.get("category_columns", [])]
     rows, total = [], 0.0
     for i, r in enumerate(table.to_pylist()):
         wav = decode_audio(r["audio"]["bytes"], sr)
@@ -61,8 +89,8 @@ def prepare_language(cfg: dict, lang: str, force: bool = False) -> str:
         sf.write(out, wav, sr, subtype="PCM_16")
         dur = len(wav) / sr
         total += dur
-        rows.append({"id": f"{lang}_{i:05d}", "audio_filepath": out, "text": r["text"], "duration": round(dur, 3),
-                     "lang": lc["code"], "language": r.get("language"), "context": r.get("context"),
+        rows.append({"id": f"{lang}_{i:05d}", "audio_filepath": out, "text": r[text_col], "duration": round(dur, 3),
+                     "lang": lc["code"], "language": r.get("language"),
                      **{c: r[c] for c in extra}})
     tmp = man + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -81,7 +109,7 @@ def main():
     ap.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml"))
     ap.add_argument("--force", action="store_true", help="re-download and overwrite the local copy")
     args, overrides = ap.parse_known_args()
-    cfg = load_config(args.config, overrides)
+    cfg = resolve_benchmark(load_config(args.config, overrides))
     setup_logging(os.path.join(cfg["paths"]["eval_data"], cfg["benchmark"]["name"], "prepare.log"))
     for lang in cfg["benchmark"]["languages"]:
         prepare_language(cfg, lang, args.force)
