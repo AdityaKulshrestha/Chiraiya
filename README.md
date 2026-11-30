@@ -24,10 +24,10 @@ Chiraiya/
 │   ├── prepare_data.py    # stream, filter, save raw + processed data
 │   └── requirements.txt
 ├── training/
-│   ├── config.sample.yaml  model.py  dataset.py  utils.py  train.py
+│   ├── README.md  config.sample.yaml  model.py  dataset.py  utils.py  train.py
 │   ├── convert_conformer.py  launch.sh  requirements.txt
 ├── evaluation/            # config.sample.yaml prepare_benchmark.py evaluate.py normalize.py run_eval.sh
-└── post_training/         # config.sample.yaml grpo.py rewards.py launch.sh requirements.txt
+└── post_training/         # README.md config.sample.yaml grpo.py rewards.py launch.sh requirements.txt
 ```
 
 ## Setup
@@ -116,74 +116,35 @@ The training stage should read `processed/train.jsonl` and `processed/val.jsonl`
 
 ## Training
 
-Model: **Conformer encoder** (IndicConformer-600M, 24 layers, d=1024, 12.5 Hz frames) → **downsample (frame
-stacking, k) + 2-layer MLP projector** → **Nandi-Mini-150M-Instruct** LLM with **LoRA** (LLM only). Encoder,
-projector and LoRA are trained together (`training/model.py`: `ConformerEncoder`, `AudioProjector`,
-`NandiDecoder`, `ASRModel`). Sequence = `[audio embeds] + [prompt] + [transcript + EOS]`, loss on transcript only.
-Encoder weights are read from the NeMo checkpoint `ai4bharat/IndicConformer` (`IndicConformer.nemo`, a tar with a
-plain PyTorch state dict; no NeMo toolkit needed). BatchNorm is folded into the depthwise convs.
+Supervised fine-tuning of the ASR model (`training/`):
+**Conformer encoder** (IndicConformer-600M) -> **frame-stacking + MLP projector** -> **Nandi-Mini-150M** LLM with **LoRA**.
+Encoder, projector and LoRA are trained together; the loss is on the transcript only.
 
-1. **Install deps** (into the existing venv):
-   ```bash
-   uv pip install --python .venv/bin/python -r training/requirements.txt
-   ```
-2. **HF token** (the checkpoints may be gated): `export HF_TOKEN=...` (read from env only, never stored).
-3. **Train**: `CUDA_VISIBLE_DEVICES=0 ./training/launch.sh` (extra args are config overrides, e.g.
-   `./training/launch.sh train.epochs=5 run_name=exp2`). Tiny smoke run: `./training/launch.sh --smoke`.
-4. **Outputs** (all under `$CHIRAIYA_ROOT`, i.e. the `paths` in your `training/config.yaml`):
-   - `checkpoints/<run_name>/latest` (resumable), `checkpoints/<run_name>/best` (best val WER/CER; no optimizer)
-   - `logs/<run_name>/train.log`, `metrics.jsonl`, TensorBoard events (`tensorboard --logdir .../logs`)
-   - `cache/` (converted encoder weights), `hf_cache/` (HF downloads)
-5. **Resume**: `train.resume=auto` (or a checkpoint dir path).
-6. **Smoke run** (20 steps, 16 val clips): `./training/launch.sh --smoke`; resume check:
-   `./training/launch.sh --smoke train.resume=auto train.max_steps=26`. Delete `checkpoints/smoke` and `logs/smoke` afterwards.
+```bash
+uv pip install --python .venv/bin/python -r training/requirements.txt
+export HF_TOKEN=...                                  # only if the model repos are gated
+cp training/config.sample.yaml training/config.yaml  # set `paths.*`
+./training/launch.sh [key=value ...]                 # e.g. train.epochs=3 run_name=exp2; train.resume=auto to resume
+```
 
-
-Config (`training/config.yaml`) keys: `paths` (manifests, output/log dirs, HF home), `audio`, `encoder`
-(source + architecture), `decoder` (repo, `lora.{r,alpha,dropout,target_modules}`), `projector`
-(`downsample: stack|conv`, `k`, `hidden`), `prompt.{text,add_bos}`, `freeze`, `optim` (per-component LRs
-`lr_encoder/lr_projector/lr_lora`, weight decay, warmup, scheduler, grad clip), `train` (epochs/max_steps,
-batch size, grad accumulation, precision, gradient checkpointing, log/eval/save intervals, resume),
-`eval` (batch size, max_samples, max_new_tokens, `repetition_penalty`, `no_repeat_ngram_size`). Note the encoder runs at 12.5 Hz, so the default `k=2` gives ~6 LLM
-audio steps per second.
-
-v2 (larger data, `processed_v2/`) additions: `prompt.add_bos: true` puts the tokenizer BOS (`<|im_start|>`) before the
-audio (`[BOS][audio][prompt][transcript+EOS]`; absent/false for old runs, and the evaluation reads it from the run's
-`config_resolved.yaml`); `freeze.encoder_warmup_steps` (encoder gets no updates for the first N steps so the projector/LoRA
-align first); `eval.repetition_penalty` / `eval.no_repeat_ngram_size` curb greedy repetition loops (1.0 / 0 = off);
-`train.best_metric: cer` (smoother than WER while WER > 1). `training/config.sample.yaml` mirrors `config.yaml`
-with placeholder paths.
+Outputs: `<output_dir>/<run_name>/{best,latest}` (+ `config_resolved.yaml`) and logs in `<log_dir>/<run_name>/`.
+For the architecture, config keys, outputs and smoke test, see [`training/README.md`](training/README.md).
 
 ## Post-training (GRPO)
 
-Reinforcement-learning stage on top of the SFT checkpoint (`post_training/`): Group Relative Policy Optimisation
-with **reward = −WER**.
+Reinforcement learning on top of the SFT checkpoint (`post_training/`): Group Relative Policy Optimisation with
+**reward = -WER**, a KL penalty to the frozen SFT reference, trained on Kathbath read speech.
 
-1. **Data:** prepare Kathbath (Data preparation, step 6) → `processed_kathbath/{train,val}.jsonl`.
-2. **Setup:** `cp post_training/config.sample.yaml post_training/config.yaml`, set `paths.*` and
-   `init.checkpoint` (the SFT run's `best` dir; the model architecture is read from that run's `config_resolved.yaml`).
-   Deps are the training ones (`uv pip install -r post_training/requirements.txt`).
-3. **Launch:** `post_training/launch.sh [key=value ...]` (e.g. `grpo.trainable=all`, `run_name=exp2`, `grpo.max_steps=500`).
-   Resume with `logging.resume=auto`.
-4. **Algorithm:** per step, `prompts_per_micro × grad_accum` clips × `group_size` (G=8) completions are sampled
-   (pure temperature / top-p sampling, no repetition guards), scored, advantages are group-normalised
-   `(r − mean)/(std + ε)` (groups with zero std get A=0 and are counted), then a PPO-style clipped policy-gradient
-   update (`clip_eps`, `num_iterations`, `loss_type: token_mean|sequence`) plus a k3 KL penalty (`beta`) to a frozen
-   **reference = the SFT checkpoint** (a snapshot of the trained tensors is swapped in for the reference pass; it is not
-   "LoRA disabled").
-5. **Reward** (`rewards.py`): `reward = max(−(WER + cer_weight·CER), clip_min)` on text normalised exactly as in
-   the evaluation stage. It is *negative* WER because GRPO maximises reward while WER is an error to minimise.
-   WER is clipped at 1 by default (`clip_min: -1`) so repetition loops don't dominate; optional `cer_weight`,
-   `empty_penalty`, `no_eos_penalty`.
-6. **Trainable parts:** `grpo.trainable: [lora]` (default; LLM LoRA only), any of `lora | projector | encoder`, or
-   `all`. Per-component LRs in `optim.lr_{lora,projector,encoder}`.
-7. **Outputs:** `<output_dir>/<run_name>/{best,latest}` in the SFT format (`encoder.pt`, `projector.pt`, `lora.pt`,
-   `trainer_state.pt`) + `config_resolved.yaml`; logs in `<log_dir>/<run_name>/` (`train.log`, `metrics.jsonl`,
-   TensorBoard). Logged per step: reward mean/std, sample WER, zero-std group fraction, KL, clip fraction, policy loss,
-   grad norms, generation length, EOS rate, throughput, memory, and `logp_gap` (rollout vs teacher-forced log-prob).
-   Validation (greedy, with the eval repetition guards) runs every `eval.every` steps on `eval.max_samples` val clips;
-   `best` is chosen by val WER.
-8. **Evaluate the result:** `./evaluation/run_eval.sh checkpoint.run_name=<grpo run_name>`.
+```bash
+cp post_training/config.sample.yaml post_training/config.yaml   # set `paths.*` and `init.checkpoint` (SFT `best` dir)
+./post_training/launch.sh [key=value ...]                       # e.g. grpo.max_steps=500 run_name=exp2; logging.resume=auto
+./evaluation/run_eval.sh checkpoint.run_name=<grpo run_name>
+```
+
+Prerequisite: Kathbath prepared with `data_preparation/config.kathbath.yaml` (Setup above). Validation (greedy
+decoding) runs every `eval.every` steps and `best` is chosen by val WER.
+For the algorithm, reward, trainable parts, config keys and logged metrics, see
+[`post_training/README.md`](post_training/README.md).
 
 ## Evaluation
 
