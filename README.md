@@ -27,7 +27,8 @@ Chiraiya/
 │   ├── README.md  config.sample.yaml  model.py  dataset.py  utils.py  train.py
 │   ├── convert_conformer.py  launch.sh  requirements.txt
 ├── evaluation/            # config.sample.yaml prepare_benchmark.py evaluate.py normalize.py run_eval.sh
-└── post_training/         # README.md config.sample.yaml grpo.py rewards.py launch.sh requirements.txt
+├── post_training/         # README.md config.sample.yaml grpo.py rewards.py launch.sh requirements.txt
+└── utils/                 # export_to_hf.py push_to_hub.py verify_hf_export.py model_card_template.md hf/ (custom HF model code)
 ```
 
 ## Setup
@@ -188,6 +189,45 @@ reference and hypothesis.
    with `predictions.jsonl` (id, reference, hypothesis, normalised text, per-sample WER/CER) and `metrics.json`
    (corpus WER/CER, duration-bucket breakdown, audio-policy counts, RTF); plus `eval_<which>.log` and
    `summary_<which>.json` one level up.
+
+## Push the model to Hugging Face
+
+`utils/` turns a training checkpoint (`encoder.pt`, `projector.pt`, `lora.pt`) into a standalone HF model: the LoRA
+adapters are merged into the LLM, the weights are written as `model.safetensors`, and the custom model, config and
+feature-extractor classes (`utils/hf/`) are bundled so users need neither this repo nor `peft`.
+Run it from the repo root with the training venv (the Nandi-Mini code is pulled from its own hub repo at load time).
+
+1. **Export** (`--dtype` is `bfloat16` by default, about 1.6 GB; `float32` is about 3 GB):
+   ```bash
+   python utils/export_to_hf.py --checkpoint <output_dir>/<run_name>/best --out hf_export/chiraiya-hi \
+       --repo-id <user>/chiraiya
+   ```
+   The training config is read from `<output_dir>/<run_name>/config_resolved.yaml` (`--config` to override). If the
+   encoder paths in it do not exist on this machine, override them with
+   `--set encoder.converted_weights=<path> encoder.nemo_extract_dir=<path>`.
+2. **Verify** that the export reproduces the training model's transcripts (exits non-zero on mismatches):
+   ```bash
+   python utils/verify_hf_export.py --hf hf_export/chiraiya-hi --checkpoint <output_dir>/<run_name>/best \
+       --manifest <benchmark>/manifest.jsonl --n 8
+   ```
+3. **Push** with a write token (keep it in the environment, never in files):
+   ```bash
+   export HF_TOKEN=...
+   python utils/push_to_hub.py --folder hf_export/chiraiya-hi --repo-id <user>/chiraiya [--private]
+   ```
+4. **Use** (also in the generated model card):
+   ```python
+   from transformers import AutoModel, AutoFeatureExtractor, AutoTokenizer
+   repo = "<user>/chiraiya"
+   model = AutoModel.from_pretrained(repo, trust_remote_code=True).eval().cuda()
+   fe = AutoFeatureExtractor.from_pretrained(repo, trust_remote_code=True)
+   tok = AutoTokenizer.from_pretrained(repo, trust_remote_code=True)
+   batch = fe([wav], sampling_rate=sr, return_tensors="pt").to("cuda")      # wav: 1-D float array
+   print(tok.batch_decode(model.generate(**batch), skip_special_tokens=True)[0])
+   ```
+
+A GRPO checkpoint exports the same way: point `--checkpoint` at its `best` directory. Add your scores to the generated
+`README.md` model card before pushing.
 
 ## Troubleshooting
 
