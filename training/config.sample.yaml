@@ -1,21 +1,21 @@
 # Training config for Hindi ASR: Conformer encoder -> projector -> Nandi-Mini LLM (+LoRA).
 # Override from CLI with bare `key.sub=value` args, e.g. `train.max_steps=20 run_name=smoke`.
 
-run_name: hi_asr_v1
+run_name: hi_asr_v3
 seed: 42
 
 paths:
   root: /path/to/workspace
   hf_home: /path/to/workspace/hf_cache
-  train_manifest: /path/to/workspace/processed/train.jsonl
-  val_manifest: /path/to/workspace/processed/val.jsonl
+  train_manifest: /path/to/workspace/processed_v3/train.jsonl
+  val_manifest: /path/to/workspace/processed_v3/val.jsonl
   output_dir: /path/to/workspace/checkpoints   # checkpoints go to <output_dir>/<run_name>/
   log_dir: /path/to/workspace/logs             # logs go to <log_dir>/<run_name>/
 
 audio:
   sample_rate: 16000
   max_duration_s: 30.0     # clips longer than this are dropped
-  min_duration_s: 0.5
+  min_duration_s: 1.0
 
 encoder:
   repo_id: ai4bharat/IndicConformer   # NeMo checkpoint; may need HF_TOKEN in env
@@ -53,14 +53,16 @@ projector:
 prompt:
   # Fixed instruction appended after the audio embeddings; transcript follows the assistant tag.
   text: "<|user|>Transcribe the audio:<|endoftext|>\n<|assistant|>"
+  add_bos: true       # prepend tokenizer BOS (<|im_start|>, id 1): [BOS][audio][prompt][transcript+EOS]. Absent -> false (old runs)
 
 freeze:
   encoder: false      # false = encoder is trained
   projector: false
   llm_base: true      # base LLM weights are always frozen; only LoRA adapters train
+  encoder_warmup_steps: 300   # encoder gets no updates for the first N optimizer steps (projector/LoRA align first); 0 = off
 
 optim:
-  lr_encoder: 3.0e-5
+  lr_encoder: 3.0e-5   # kept: the encoder is already strong; larger LRs risk wrecking it
   lr_projector: 5.0e-4
   lr_lora: 2.0e-4
   weight_decay: 0.01
@@ -68,27 +70,29 @@ optim:
   eps: 1.0e-8
   grad_clip: 1.0
   scheduler: cosine    # cosine | linear
-  warmup_steps: 100
+  warmup_steps: 300
   min_lr_ratio: 0.05
 
 train:
-  epochs: 10
+  epochs: 8
   max_steps: null      # if set, overrides epochs
-  batch_size: 8
-  grad_accum: 2
+  batch_size: 128
+  grad_accum: 1
   precision: bf16      # bf16 | fp32 (autocast)
   gradient_checkpointing: true
-  num_workers: 4
-  log_every: 10
-  eval_every: 100
-  save_every: 200
+  num_workers: 16
+  log_every: 20
+  eval_every: 500
+  save_every: 500
   keep_optimizer_in_latest: true
-  best_metric: wer     # wer | cer
+  best_metric: cer     # wer | cer. CER is smoother than WER, which saturates/exceeds 1 while the model still loops
   resume: null         # path to a checkpoint dir, or "auto" to resume <run_dir>/latest
   max_train_samples: null   # debug: subset size
 
 eval:
-  batch_size: 16
-  max_samples: null    # null = all of val.jsonl
+  batch_size: 32
+  max_samples: 300     # null = all of val.jsonl (slow)
   max_new_tokens: 160
+  repetition_penalty: 1.1     # greedy decoding guards against loops ('ठीक है ठीक है ...'); 1.0 = off
+  no_repeat_ngram_size: 4     # ban tokens that would repeat a generated 4-gram; 0 = off
   num_examples: 3      # hypothesis/reference pairs printed at each eval

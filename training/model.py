@@ -5,7 +5,7 @@ Pipeline (shapes use real dims: encoder 12.5 Hz / d_e=1024, k=2, d_llm=832):
       --ConformerEncoder-->    (B, T, d_e)          T ~ T_mel/8   (80 ms frames)
       --frame stacking k-->    (B, T/k, k*d_e)
       --MLP projector-->       (B, T/k, d_llm)
-      --concat [audio | prompt | transcript] along time--> LLM ``inputs_embeds``
+      --concat [BOS? | audio | prompt | transcript] along time--> LLM ``inputs_embeds``
 
 Example (illustrative, 4 s audio, k=4): (1,50,1024) -> (1,13,4096) -> (1,13,832); concatenated
 with text embeddings (1,N,832) along dim 1 -> (1,13+N,832).
@@ -332,6 +332,12 @@ class ASRModel(nn.Module):
         self.register_buffer("prompt_ids", torch.tensor(tok(cfg["prompt"]["text"], add_special_tokens=False).input_ids),
                              persistent=False)
         self.eos_id = self.decoder.eos_id
+        # Optional BOS (<|im_start|>) in front of the audio; absent key -> False keeps old checkpoints consistent.
+        self.add_bos = bool(cfg["prompt"].get("add_bos", False))
+        if self.add_bos and tok.bos_token_id is None:
+            raise ValueError("prompt.add_bos=true but the tokenizer has no bos_token_id")
+        self.register_buffer("bos_ids", torch.tensor([tok.bos_token_id] if self.add_bos else [], dtype=torch.long),
+                             persistent=False)
         if cfg["freeze"].get("encoder", False):
             for q in self.encoder.parameters():
                 q.requires_grad_(False)
@@ -364,15 +370,17 @@ class ASRModel(nn.Module):
 
     # ---- sequence construction
     def _build_training_inputs(self, audio, audio_lens, target_ids: List[List[int]]):
-        """Right-padded [audio | prompt | transcript+EOS]; labels only on transcript tokens."""
+        """Right-padded [BOS? | audio | prompt | transcript+EOS]; labels only on transcript tokens."""
         dev = audio.device
         prompt_emb = self.decoder.embed_tokens(self.prompt_ids.to(dev))
+        bos_emb = self.decoder.embed_tokens(self.bos_ids.to(dev)).to(audio.dtype)
+        nb = len(bos_emb)
         seqs, labs = [], []
         for i, tgt in enumerate(target_ids):
             t = torch.as_tensor(tgt, device=dev)
-            seqs.append(torch.cat([audio[i, :audio_lens[i]], prompt_emb.to(audio.dtype),
+            seqs.append(torch.cat([bos_emb, audio[i, :audio_lens[i]], prompt_emb.to(audio.dtype),
                                    self.decoder.embed_tokens(t).to(audio.dtype)]))
-            labs.append(torch.cat([torch.full((int(audio_lens[i]) + len(prompt_emb),), -100, device=dev), t]))
+            labs.append(torch.cat([torch.full((nb + int(audio_lens[i]) + len(prompt_emb),), -100, device=dev), t]))
         L = max(s.shape[0] for s in seqs)
         emb = audio.new_zeros(len(seqs), L, audio.shape[-1])
         mask = torch.zeros(len(seqs), L, dtype=torch.long, device=dev)
@@ -393,11 +401,33 @@ class ASRModel(nn.Module):
         loss = F.cross_entropy(logits.float(), shift[sel])
         return {"loss": loss, "n_tokens": int(sel.sum())}
 
+    @staticmethod
+    def _repetition_guard(logits, prev, rp: float, ng: int):
+        if rp != 1.0:
+            sc = logits.gather(1, prev)
+            logits = logits.scatter(1, prev, torch.where(sc > 0, sc / rp, sc * rp))
+        if ng > 1 and prev.shape[1] >= ng - 1:
+            for b, row in enumerate(prev.tolist()):
+                tail = tuple(row[len(row) - ng + 1:])
+                for j in range(len(row) - ng + 1):
+                    if tuple(row[j:j + ng - 1]) == tail:
+                        logits[b, row[j + ng - 1]] = float("-inf")
+        return logits
+
     @torch.no_grad()
-    def transcribe(self, wavs, wav_lens, max_new_tokens: int = 160) -> List[str]:
-        """Greedy decoding with KV cache from `inputs_embeds` (left-padded prefixes)."""
+    def transcribe(self, wavs, wav_lens, max_new_tokens: int = 160, repetition_penalty: Optional[float] = None,
+                   no_repeat_ngram_size: Optional[int] = None) -> List[str]:
+        """Greedy decoding with KV cache from `inputs_embeds` (left-padded prefixes).
+
+        Repetition guards (defaults from cfg eval.*; absent -> off): `repetition_penalty` (>1 divides positive /
+        multiplies negative logits of already generated tokens, as in HF) and `no_repeat_ngram_size` (bans tokens
+        that would repeat a generated n-gram). Both only look at generated tokens, never the audio/prompt.
+        """
         from transformers import DynamicCache
 
+        ev = self.cfg.get("eval", {})
+        rp = float(ev.get("repetition_penalty", 1.0) if repetition_penalty is None else repetition_penalty)
+        ng = int(ev.get("no_repeat_ngram_size", 0) if no_repeat_ngram_size is None else no_repeat_ngram_size)
         was_training = self.training
         self.eval()
         dev = wavs.device
@@ -405,7 +435,8 @@ class ASRModel(nn.Module):
             audio, audio_lens = self.encode_audio(wavs, wav_lens)
             prompt_emb = self.decoder.embed_tokens(self.prompt_ids.to(dev)).to(audio.dtype)
             B = audio.shape[0]
-            pre = [torch.cat([audio[i, :audio_lens[i]], prompt_emb]) for i in range(B)]
+            bos_emb = self.decoder.embed_tokens(self.bos_ids.to(dev)).to(audio.dtype)
+            pre = [torch.cat([bos_emb, audio[i, :audio_lens[i]], prompt_emb]) for i in range(B)]
             L = max(p.shape[0] for p in pre)
             emb = audio.new_zeros(B, L, audio.shape[-1])
             mask = torch.zeros(B, L, dtype=torch.long, device=dev)
@@ -418,7 +449,10 @@ class ASRModel(nn.Module):
             done = torch.zeros(B, dtype=torch.bool, device=dev)
             last_pos = pos[:, -1]
             for t in range(max_new_tokens):
-                nxt = self.decoder.logits(out.last_hidden_state[:, -1]).argmax(-1)
+                logits = self.decoder.logits(out.last_hidden_state[:, -1]).float()
+                if t > 0 and (rp != 1.0 or ng > 1):
+                    logits = self._repetition_guard(logits, gen[:, :t], rp, ng)
+                nxt = logits.argmax(-1)
                 nxt = torch.where(done, torch.full_like(nxt, self.eos_id), nxt)
                 gen[:, t] = nxt
                 done |= nxt == self.eos_id

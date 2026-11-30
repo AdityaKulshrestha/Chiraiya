@@ -4,6 +4,9 @@ __pycache__/
 workspace/
 # local configs (copy from config.sample.yaml)
 */config.yaml
+*/config.*.yaml
+!*/config.sample.yaml
+!*/config.*.sample.yaml
 # never commit secrets or artifacts
 .env
 *.pt

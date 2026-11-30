@@ -9,6 +9,7 @@ A small ASR model trained on a subset of [ai4bharat/IndicVoices](https://hugging
 | Data preparation | `data_preparation/`| Ready       |
 | Training         | `training/`        | Ready (see Training) |
 | Evaluation       | `evaluation/`      | Ready (see Evaluation) |
+| Post-training    | `post_training/`   | Ready (see Post-training, GRPO) |
 
 ## Layout
 
@@ -16,12 +17,14 @@ A small ASR model trained on a subset of [ai4bharat/IndicVoices](https://hugging
 Chiraiya/
 ├── data_preparation/
 │   ├── config.sample.yaml # all data settings (paths, filters, subset size); copy to config.yaml
+│   ├── config.kathbath.sample.yaml  # Kathbath (read speech) for post-training; copy to config.kathbath.yaml
 │   ├── prepare_data.py    # stream, filter, save raw + processed data
 │   └── requirements.txt
 ├── training/
 │   ├── config.sample.yaml  model.py  dataset.py  utils.py  train.py
 │   ├── convert_conformer.py  launch.sh  requirements.txt
-└── evaluation/            # config.sample.yaml prepare_benchmark.py evaluate.py normalize.py run_eval.sh
+├── evaluation/            # config.sample.yaml prepare_benchmark.py evaluate.py normalize.py run_eval.sh
+└── post_training/         # config.sample.yaml grpo.py rewards.py launch.sh requirements.txt
 ```
 
 ## Setup
@@ -72,8 +75,18 @@ Chiraiya/
    uv run --no-project --python .venv/bin/python data_preparation/prepare_data.py --config path/to/config.yaml
    ```
    Clips are streamed, so the full dataset is not downloaded. The run prints
-   kept/rejected counts per filter. A harmless "Fatal Python error" at exit
-   comes from the streaming shutdown and does not affect the output.
+   kept/rejected counts per filter.
+
+6. **Kathbath (read speech, for post-training).** The same script is dataset-agnostic via config
+   (`dataset.splits`, `audio_column`/`text_column`/`duration_column`, `save_raw`, `text.allowed_regex`, `filters.dedupe`):
+   ```bash
+   cp data_preparation/config.kathbath.sample.yaml data_preparation/config.kathbath.yaml   # set paths (git-ignored)
+   .venv/bin/python data_preparation/prepare_data.py --config data_preparation/config.kathbath.yaml
+   ```
+   Uses the dataset's own `train` / `valid` splits for `train.jsonl` / `val.jsonl` (no random split) and processes
+   all clips. Clean-data filters: 3-30 s, estimated SNR ≥ 15 dB, words/s bounds, ≥ 3 words, NFC + whitespace
+   collapse, zero-width chars stripped, tags/brackets rejected, text restricted to Devanagari + digits + basic
+   punctuation, de-duplication of identical (speaker, text, duration). Manifests also carry `speaker_id`.
 
 ## Output
 
@@ -125,11 +138,49 @@ plain PyTorch state dict; no NeMo toolkit needed). BatchNorm is folded into the 
 
 Config (`training/config.yaml`) keys: `paths` (manifests, output/log dirs, HF home), `audio`, `encoder`
 (source + architecture), `decoder` (repo, `lora.{r,alpha,dropout,target_modules}`), `projector`
-(`downsample: stack|conv`, `k`, `hidden`), `prompt.text`, `freeze`, `optim` (per-component LRs
+(`downsample: stack|conv`, `k`, `hidden`), `prompt.{text,add_bos}`, `freeze`, `optim` (per-component LRs
 `lr_encoder/lr_projector/lr_lora`, weight decay, warmup, scheduler, grad clip), `train` (epochs/max_steps,
 batch size, grad accumulation, precision, gradient checkpointing, log/eval/save intervals, resume),
-`eval` (batch size, max_new_tokens). Note the encoder runs at 12.5 Hz, so the default `k=2` gives ~6 LLM
+`eval` (batch size, max_samples, max_new_tokens, `repetition_penalty`, `no_repeat_ngram_size`). Note the encoder runs at 12.5 Hz, so the default `k=2` gives ~6 LLM
 audio steps per second.
+
+v2 (larger data, `processed_v2/`) additions: `prompt.add_bos: true` puts the tokenizer BOS (`<|im_start|>`) before the
+audio (`[BOS][audio][prompt][transcript+EOS]`; absent/false for old runs, and the evaluation reads it from the run's
+`config_resolved.yaml`); `freeze.encoder_warmup_steps` (encoder gets no updates for the first N steps so the projector/LoRA
+align first); `eval.repetition_penalty` / `eval.no_repeat_ngram_size` curb greedy repetition loops (1.0 / 0 = off);
+`train.best_metric: cer` (smoother than WER while WER > 1). `training/config.sample.yaml` mirrors `config.yaml`
+with placeholder paths.
+
+## Post-training (GRPO)
+
+Reinforcement-learning stage on top of the SFT checkpoint (`post_training/`): Group Relative Policy Optimisation
+with **reward = −WER**.
+
+1. **Data:** prepare Kathbath (Data preparation, step 6) → `processed_kathbath/{train,val}.jsonl`.
+2. **Setup:** `cp post_training/config.sample.yaml post_training/config.yaml`, set `paths.*` and
+   `init.checkpoint` (the SFT run's `best` dir; the model architecture is read from that run's `config_resolved.yaml`).
+   Deps are the training ones (`uv pip install -r post_training/requirements.txt`).
+3. **Launch:** `post_training/launch.sh [key=value ...]` (e.g. `grpo.trainable=all`, `run_name=exp2`, `grpo.max_steps=500`).
+   Resume with `logging.resume=auto`.
+4. **Algorithm:** per step, `prompts_per_micro × grad_accum` clips × `group_size` (G=8) completions are sampled
+   (pure temperature / top-p sampling, no repetition guards), scored, advantages are group-normalised
+   `(r − mean)/(std + ε)` (groups with zero std get A=0 and are counted), then a PPO-style clipped policy-gradient
+   update (`clip_eps`, `num_iterations`, `loss_type: token_mean|sequence`) plus a k3 KL penalty (`beta`) to a frozen
+   **reference = the SFT checkpoint** (a snapshot of the trained tensors is swapped in for the reference pass; it is not
+   "LoRA disabled").
+5. **Reward** (`rewards.py`): `reward = max(−(WER + cer_weight·CER), clip_min)` on text normalised exactly as in
+   the evaluation stage. It is *negative* WER because GRPO maximises reward while WER is an error to minimise.
+   WER is clipped at 1 by default (`clip_min: -1`) so repetition loops don't dominate; optional `cer_weight`,
+   `empty_penalty`, `no_eos_penalty`.
+6. **Trainable parts:** `grpo.trainable: [lora]` (default; LLM LoRA only), any of `lora | projector | encoder`, or
+   `all`. Per-component LRs in `optim.lr_{lora,projector,encoder}`.
+7. **Outputs:** `<output_dir>/<run_name>/{best,latest}` in the SFT format (`encoder.pt`, `projector.pt`, `lora.pt`,
+   `trainer_state.pt`) + `config_resolved.yaml`; logs in `<log_dir>/<run_name>/` (`train.log`, `metrics.jsonl`,
+   TensorBoard). Logged per step: reward mean/std, sample WER, zero-std group fraction, KL, clip fraction, policy loss,
+   grad norms, generation length, EOS rate, throughput, memory, and `logp_gap` (rollout vs teacher-forced log-prob).
+   Validation (greedy, with the eval repetition guards) runs every `eval.every` steps on `eval.max_samples` val clips;
+   `best` is chosen by val WER.
+8. **Evaluate the result:** `./evaluation/run_eval.sh checkpoint.run_name=<grpo run_name>`.
 
 ## Evaluation
 

@@ -1,0 +1,2 @@
+# GRPO post-training reuses the training and evaluation dependencies (see ../training/requirements.txt).
+-r ../training/requirements.txt

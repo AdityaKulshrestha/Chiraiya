@@ -1,0 +1,43 @@
+# Kathbath (Hindi read speech) preparation for post-training. Copy to config.kathbath.yaml and edit paths.
+# Usage: .venv/bin/python data_preparation/prepare_data.py --config data_preparation/config.kathbath.yaml
+dataset:
+  name: ai4bharat/Kathbath
+  config: hindi
+  splits: {train: train, val: valid}   # HF splits -> train.jsonl / val.jsonl (no random split)
+  audio_column: audio_filepath
+  text_column: text
+  duration_column: duration
+  speaker_column: speaker_id           # stored in the manifest and used for de-duplication
+  max_samples: null                    # kept clips per split; null = all (~92k train)
+  max_samples_val: null
+  max_scan: 1000000                    # safety cap on streamed examples per split
+  shuffle_buffer: null                 # null = shard order (we process everything anyway)
+  save_raw: true                       # also keep the untouched original audio
+  hf_token_env: HF_TOKEN               # export HF_TOKEN if the dataset requires it
+
+paths:
+  raw_dir: /path/to/workspace/raw_kathbath
+  processed_dir: /path/to/workspace/processed_kathbath
+  hf_cache_dir: /path/to/workspace/hf_cache
+
+filters:
+  min_duration: 3.0        # seconds
+  max_duration: 30.0
+  min_snr: 15.0            # dB, estimated from audio (dataset has no SNR field); null disables
+  min_avg_words_per_sec: 0.5
+  max_avg_words_per_sec: 5.0
+  min_words: 3
+  dedupe: true             # drop identical (speaker, text, duration)
+
+text:
+  nfc: true                              # unicode NFC + whitespace collapse
+  strip_chars: '\u200b\u200c\u200d\ufeff'   # zero-width junk removed before filtering
+  reject_regex: '<[^>]+>|\[[^\]]+\]'     # drop clips with <tags> / [tags]
+  allowed_regex: '[\u0900-\u097F0-9 .,?!''"\-:;]+'   # whole text must be Devanagari + digits + basic punctuation
+
+audio:
+  sample_rate: 16000
+
+split:        # only used for the random-split mode (single `dataset.split`); unused when `splits` is set
+  val_fraction: 0.01
+  seed: 42

@@ -104,6 +104,17 @@ def main():
         state.update({k: st[k] for k in ("step", "best", "best_step")})
         log.info("resumed from %s at step %d (best %s=%.4f @ %d)", resume, state["step"], tr["best_metric"],
                  state["best"], state["best_step"])
+    # Encoder warm-up freeze: encoder params stay in the optimizer but get no grads (AdamW skips grad=None)
+    # until `freeze.encoder_warmup_steps`, so the projector/LoRA align first.
+    enc_warmup = int(cfg["freeze"].get("encoder_warmup_steps", 0) or 0) if comps["encoder"] else 0
+
+    def set_encoder_grad(flag):
+        for p in comps["encoder"]:
+            p.requires_grad_(flag)
+
+    if enc_warmup and state["step"] < enc_warmup:
+        set_encoder_grad(False)
+        log.info("encoder frozen until step %d (freeze.encoder_warmup_steps)", enc_warmup)
     with open(os.path.join(run_dir, "config_resolved.yaml"), "w") as f:
         f.write(resolved_config_str(cfg))
 
@@ -180,6 +191,9 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             step += 1
             state["step"] = step
+            if enc_warmup and step == enc_warmup:
+                set_encoder_grad(True)
+                log.info("step %d: encoder unfrozen", step)
             gn_acc += gn
             n_acc += 1
 

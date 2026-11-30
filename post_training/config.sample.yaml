@@ -1,0 +1,87 @@
+# GRPO post-training for the Hindi ASR model (SFT checkpoint -> reward = -WER on Kathbath).
+# Override from the CLI with bare `key.sub=value` args, e.g. `grpo.max_steps=20 run_name=smoke grpo.trainable=[lora,projector]`.
+
+run_name: hi_asr_grpo_v1
+seed: 42
+
+paths:
+  root: /path/to/workspace
+  hf_home: /path/to/workspace/hf_cache
+  train_manifest: /path/to/workspace/processed_kathbath/train.jsonl   # output of data_preparation (Kathbath config)
+  val_manifest: /path/to/workspace/processed_kathbath/val.jsonl
+  output_dir: /path/to/workspace/checkpoints    # checkpoints go to <output_dir>/<run_name>/{best,latest}
+  log_dir: /path/to/workspace/logs              # logs go to <log_dir>/<run_name>/
+
+init:
+  # SFT checkpoint dir (encoder.pt/projector.pt/lora.pt). It is both the starting policy AND the frozen reference
+  # policy for the KL term. Model architecture is read from `config_resolved.yaml` in its parent (the SFT run dir).
+  checkpoint: /path/to/workspace/checkpoints/hi_asr_v2/best
+  model_config: null                  # null -> <checkpoint>/../config_resolved.yaml
+
+audio:
+  sample_rate: 16000
+  min_duration_s: 3.0
+  max_duration_s: 30.0                # clips outside [min, max] are dropped
+
+grpo:
+  trainable: [lora]                   # any of: lora | projector | encoder ; or the single word `all`
+  group_size: 8                       # G samples per audio clip
+  prompts_per_micro: 8                # audio clips per forward/backward chunk (chunk = 8 x 8 = 64 sequences)
+  grad_accum: 2                       # chunks per optimizer step -> 16 clips x 8 = 128 sequences per step
+  max_steps: 2000                     # optimizer steps (null -> use epochs); ~6 s/step on an H100 -> ~3.5 h
+  epochs: null
+  num_iterations: 1                   # optimizer updates per rollout batch; 1 = fully on-policy (ratio == 1)
+  temperature: 1.0                    # rollout temperature (also applied to logits when recomputing log-probs)
+  top_p: 1.0                          # pure sampling by default; no repetition guards during rollouts
+  max_new_tokens: 160
+  clip_eps: 0.2                       # PPO-style ratio clipping range
+  beta: 0.01                          # KL(policy || SFT reference) weight, k3 estimator (DeepSeekMath GRPO); 0 = off, no ref pass
+  loss_type: token_mean               # token_mean (over all tokens of a chunk) | sequence (mean of per-sequence means)
+  adv_std_eps: 1.0e-4                 # advantage = (r - mean) / (std + eps); groups with std < zero_std_tol get A = 0
+  zero_std_tol: 1.0e-6
+  lora_dropout: 0.0                   # overrides the SFT LoRA dropout so rollouts and the update see the same policy
+  gradient_checkpointing: true
+  precision: bf16                     # bf16 | fp32 (autocast)
+  num_workers: 4
+  # Memory (H100 95 GB), 64 sequences/chunk, <=30 s clips: peak ~7 GB with [lora], ~16 GB with `all` (observed); worst case
+  # (all 160 tokens, 30 s clips) estimated < 35 GB, i.e. >60% headroom. Lower prompts_per_micro if you run out.
+
+optim:
+  lr_lora: 1.0e-5
+  lr_projector: 5.0e-6                # only used if `projector` is trainable
+  lr_encoder: 1.0e-6                  # only used if `encoder` is trainable
+  weight_decay: 0.0
+  betas: [0.9, 0.99]
+  eps: 1.0e-8
+  grad_clip: 1.0
+  scheduler: cosine                   # cosine | linear
+  warmup_steps: 20
+  min_lr_ratio: 0.1
+
+reward:
+  # reward = -WER (negative: GRPO maximises reward, WER is an error to minimise), see post_training/rewards.py
+  cer_weight: 0.0                     # >0 blends in -CER: reward = -(WER + cer_weight * CER)
+  clip_min: -1.0                      # reward floor, i.e. WER clipped at 1.0 so repetition loops do not dominate
+  empty_penalty: 0.0                  # extra penalty for an empty hypothesis
+  no_eos_penalty: 0.0                 # extra penalty if generation was truncated without EOS
+  normalize:                          # keep identical to `normalize` in evaluation/config.yaml
+    nfc: true
+    remove_zero_width: true
+    strip_punctuation: true
+    digits: ascii
+    lowercase_latin: true
+    strip_nukta: false
+
+eval:                                 # validation = greedy decoding (with the repetition guards, like evaluation/)
+  every: 50                           # optimizer steps
+  max_samples: 300                    # first N clips of val.jsonl (null = all)
+  batch_size: 16
+  max_new_tokens: 160
+  repetition_penalty: 1.1
+  no_repeat_ngram_size: 4
+  num_examples: 3
+
+logging:
+  log_every: 1
+  save_every: 50                      # `latest` (with optimizer) every N steps; `best` (by val WER) at eval time
+  resume: null                        # checkpoint dir, or "auto" to resume <output_dir>/<run_name>/latest
