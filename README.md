@@ -27,6 +27,7 @@ Chiraiya/
 │   ├── README.md  config.sample.yaml  model.py  dataset.py  utils.py  train.py
 │   ├── convert_conformer.py  launch.sh  requirements.txt
 ├── evaluation/            # config.sample.yaml prepare_benchmark.py evaluate.py normalize.py run_eval.sh
+├── inference/             # eval_in22_legal.py requirements.txt (quick HF-model eval on in22-legal)
 ├── post_training/         # README.md config.sample.yaml grpo.py rewards.py launch.sh requirements.txt
 └── utils/                 # export_to_hf.py push_to_hub.py verify_hf_export.py model_card_template.md hf/ (custom HF model code)
 ```
@@ -189,6 +190,25 @@ reference and hypothesis.
    with `predictions.jsonl` (id, reference, hypothesis, normalised text, per-sample WER/CER) and `metrics.json`
    (corpus WER/CER, duration-bucket breakdown, audio-policy counts, RTF); plus `eval_<which>.log` and
    `summary_<which>.json` one level up.
+
+## Quick inference eval (Hugging Face models)
+
+`inference/eval_in22_legal.py` runs any HF ASR model on a small subset of
+[adalat-ai/in22-legal](https://huggingface.co/datasets/adalat-ai/in22-legal), prints the first 5 reference/hypothesis
+pairs and the WER over the subset.
+
+```bash
+uv pip install --python .venv/bin/python -r inference/requirements.txt
+uv run --no-project --python .venv/bin/python inference/eval_in22_legal.py \
+    --model openai/whisper-small --lang hi --num_samples 20
+```
+
+| Arg | Meaning | Default |
+|-----|---------|---------|
+| `--model` | HF model id or local path (required) | - |
+| `--lang` | `hi`, `kn` or `ml` | `hi` |
+| `--num_samples` | Number of clips to evaluate | 20 |
+| `--device` | `cuda:0`, `cpu`, ... | `cuda:0` |
 
 ## Push the model to Hugging Face
 
